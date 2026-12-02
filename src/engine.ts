@@ -110,7 +110,7 @@ const AGENT_SYSTEM = `你是 UI 测试探索 Agent,在真实浏览器/应用里"
 - **打开/导入/上传已有本地文件必须用 click_and_open(target, file_path)**，例如点击 Import file 并选择目录参数下的文件时，file_path 保留为 "\${rdcPath}/\${rdcName}"。该工具点击前接管 Electron 原生打开对话框或网页文件选择器，不需要也不能在 DOM 中寻找原生文件名输入框；不要用 click_and_save（它用于生成新文件）、PowerShell、剪贴板或按键脚本来导入。若先有 Open file 页面入口，先用 click 进入，再对实际触发文件选择的 Import file 按钮用 click_and_open。工具成功仅表示已选择文件，仍须 wait_for/assert_* 验证 Explorer 等预期结果。
 - 若提示"未找到 / 匹配多个 / 无法唯一定位",先 get_page_state 看最新 ref,再改用具体 ref 或更精确的名称。
 - 只有快照标记为原生 <select> 的控件才用 select_option，下拉控件本身填 target，选项文本或值填 value。自定义下拉框先点击展开，再 click 选项。SN 选项显示为单独一行时，target 只填描述中的 SN 或参数占位符，不拼接旁边的设备号或外层容器文本；ARIA 中可见 option/menuitem/radio 等角色时可用 click 的 role 限定。
-- 选择设备后，如果描述的预期是 Application to profile 等后续区域出现，立即用 wait_for 等待该区域，然后调用 step_done。只有描述明确要求校验所选 SN 时才额外验证该值；无需再操作设备下拉框。
+- 选择设备后，如果描述的预期是 Application to profile 等后续区域出现，立即用 wait_for 等待该区域，然后调用 step_done。SN 是选择操作的目标；只有描述要求验证所选 SN 时才去已选区域验证该值。
 - 若描述要求验证所选应用或设备的身份，在已选控件或明确的已选区域断言参数值。不要仅在全页面搜索同一包名来证明选择成功。ARIA 中若显示 listitem/row 内包含标题和当前值，使用 assert_text(target=标题, text=参数引用, container_role="listitem" 或 "row") 验证整行；标题本身不包含旁边的当前值。不要重复同一歧义断言或随意取第一项。
 - 当前磁盘/设备状态可能来自上次运行。当前步骤要求选择应用、设备或配置时，即使当前值碰巧正确，也必须执行并记录能建立该状态的操作（原生 select/check/uncheck 是幂等的，自定义选择器应展开并重新选择目标）。先操作、再验证选择结果；不能在选择之前断言目标已选中。仅为了解初始值时使用 get_page_state，不要把预检查录成 assert_*。禁止通过删掉/放宽断言掩盖错误。
 - 邻近字段是 DOM 关联线索，不是真实 accessible name。优先使用 ref 或用户 @规则操作对应控件；重复字段必须限定范围。数字字段的单位与数值分开：100us 通常填数字 100，再按页面行为 Enter 或 Tab 提交，并用 assert_value 验证提交后的值。不要把单位填进 number input，也不要臆测单位换算。
@@ -141,9 +141,10 @@ interface ToolCtx {
 
 export function makeTools(ctx: ToolCtx): ToolSet {
   const { session, traj } = ctx;
-  // Only rejected literal inputs require the same operation to be corrected.
+  // A rejected visibility probe never ran. Completion still requires a recorded
+  // assertion when requested. Rejected action inputs must be corrected.
   // Ordinary tool failures may be recovered through a different tool (custom selects, etc.).
-  const pendingFailures = new Set<string>();
+  const pendingFailures = new Map<string, string>();
   const unrecoveredFailures = new Map<string, string>();
   const actionTools = new Set(['click', 'click_and_open', 'click_and_save', 'fill', 'check', 'uncheck',
     'select_option', 'hover', 'press_key', 'run_command', 'write_file']);
@@ -417,7 +418,10 @@ export function makeTools(ctx: ToolCtx): ToolSet {
       description: '当前步骤的全部要求(含预期结果的断言)都完成后调用,给出一句执行摘要。成功后停止,不要再调用任何工具。',
       inputSchema: z.object({ summary: z.string() }),
       execute: async ({ summary }) => {
-        if (pendingFailures.size) return `操作失败尚未修正，请重新正确执行: ${[...pendingFailures].join(', ')}`;
+        if (pendingFailures.size) {
+          const failures = [...pendingFailures].map(([name, error]) => `${name}: ${error}`).join('；');
+          return `操作失败尚未修正，请重新正确执行: ${failures}`;
+        }
         if (unrecoveredFailures.size) {
           const failures = [...unrecoveredFailures].map(([name, error]) => `${name}: ${error.slice(0, 300)}`).join('; ');
           return `普通工具失败尚未恢复: ${failures}。请成功执行替代操作；仅观察或断言不能代替失败的操作，失败的断言/读取可以重试自身。`;
@@ -464,9 +468,9 @@ export function makeTools(ctx: ToolCtx): ToolSet {
       if (typeof args.target === 'string' && /^(?:e\d+|@[A-Za-z_]\w*)$/.test(args.target)) delete args.target;
       const error = name === 'step_done' ? undefined : literalReferenceError(args, ctx.config.params);
       if (error) {
-        pendingFailures.add(name);
+        if (name !== 'wait_for' && name !== 'assert_visible') pendingFailures.set(name, error);
         ctx.flag.lastError = `${name}: ${error}`;
-        return `操作失败:${error}`;
+        return `操作失败:${error}。本次调用未执行。`;
       }
       const mark = traj.steps.length;
       const result = await guard(async () => execute(input, options));

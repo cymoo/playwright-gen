@@ -97,6 +97,96 @@ test('保留 reuse.json 时也能按字面 SN 选择；真正同名的选项须�
   await expect(session.click('SN-A', 'option')).rejects.toThrow('必须唯一匹配');
 });
 
+function remoteDevicePicker(sn: string, temporaryTitle: boolean, reverse = false, textLabel = true) {
+  const options = [sn, 'SN-OTHER'];
+  if (reverse) options.reverse();
+  return `
+    <div title="Please select device" onclick="document.querySelector('#popup').hidden = false">
+      <div tabindex="0">Please select device<span>${sn}</span></div>
+    </div>
+    <!-- Like a portalled menu, the options are siblings of the trigger wrappers. -->
+    <div id="popup" hidden>
+      ${options.map(value => `<div ${temporaryTitle ? `title="${value}"` : ''} onclick="
+        document.querySelector('output').value = '${value}';
+        document.querySelector('#popup').hidden = true;
+        document.querySelector('section').hidden = false">
+        <span>${textLabel ? value : 'USB device'}</span><span>USB</span>
+      </div>`).join('')}
+    </div>
+    <section aria-label="Connected device" hidden><h2>Application to profile</h2><output></output></section>
+  `;
+}
+
+for (const parameterized of [true, false]) {
+  test(`独立弹出的设备列表可按${parameterized ? '参数' : '字面 SN 的 ref'}选择并回放，冷启动选项没有 title`, async ({ page }) => {
+    test.setTimeout(60_000);
+    const root = join(process.cwd(), 'output');
+    mkdirSync(root, { recursive: true });
+    const dir = mkdtempSync(join(root, 'device-portal-'));
+    try {
+      const html = join(dir, 'fixture.html');
+      const target = { mode: 'web' as const, url: pathToFileURL(html).href };
+      const sn = 'SN-A';
+      const identity = parameterized ? '${deviceSn}' : sn;
+      const description = `在 Please select device 选择 ${identity}，等待 Application to profile 出现`;
+      const config = configForDescription(description, { params: { deviceSn: sn }, rules: {} });
+      writeFileSync(html, remoteDevicePicker(sn, true));
+      const session = new Session(target, { headless: true, ...config });
+      session.page = page;
+      await session.goto(target.url);
+      await session.snapshot();
+      const traj = new Trajectory();
+      traj.add({ kind: 'goto', url: target.url });
+      const flag = { done: false, summary: '', rejects: 0 };
+      const tools = makeTools({ session, traj, flag, config, description, mark: 1,
+        runDir: dir, needsAssert: true, vision: false });
+      await tools.click.execute!({ target: 'e1' }, toolOptions);
+      const choice = parameterized ? identity : await page.getByTitle(sn, { exact: true }).getAttribute('data-pwref');
+      expect(await tools.click.execute!({ target: choice }, toolOptions)).toContain('已点击');
+      expect(traj.steps[2]).toEqual({ kind: 'click', target: { kind: 'text', text: identity, exact: true, visible: true, scope: '#popup' } });
+      if (parameterized) {
+        expect(await tools.wait_for.execute!({ target: sn }, toolOptions)).toContain('本次调用未执行');
+        expect(await tools.step_done.execute!({ summary: '已选择' }, toolOptions)).toContain('尚未做任何断言');
+      }
+      expect(await tools.assert_visible.execute!({ target: 'Application to profile' }, toolOptions)).toContain('断言通过');
+      expect(await tools.assert_text.execute!({ target: 'Application to profile', text: identity, container_role: 'region' }, toolOptions))
+        .toContain('断言通过');
+      await tools.step_done.execute!({ summary: '已连接设备' }, toolOptions);
+      expect(flag.done).toBe(true);
+      const spec = join(dir, 'device.spec.ts');
+      const code = renderTest(traj, { testName: '连接设备', description, target });
+      if (parameterized) expect(code).not.toContain(sn);
+      expect(code).not.toContain(`getByTitle('${sn}'`);
+      writeFileSync(spec, code);
+      writeRuntime(dir);
+      const next = parameterized ? 'SN-B' : sn;
+      writeFileSync(html, remoteDevicePicker(next, false, true));
+      const result = await runPlaywright(spec, 25000, parameterized ? { deviceSn: next } : {});
+      expect(result.passed, result.output).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('参数化选项的 SN 仅出现在 title 时，用可见的精确 title 定位', async ({ page }) => {
+  const session = new Session({ mode: 'web', url: 'about:blank' }, { headless: true, params: { deviceSn: 'SN-A' } });
+  session.page = page;
+  const markup = remoteDevicePicker('SN-A', true, false, false);
+  await page.setContent(markup + '<div title="SN-A" hidden>过期设备</div>');
+  await session.snapshot();
+  await session.click('e1');
+  await session.snapshot();
+  expect(await session.click('${deviceSn}')).toEqual({ kind: 'title', text: '${deviceSn}', visible: true });
+  await expect(page.locator('output')).toHaveText('SN-A');
+  await session.click('e1');
+  await page.locator('#popup').evaluate(el => {
+    el.append(el.querySelector('[title="SN-A"]')!.cloneNode(true));
+  });
+  await session.snapshot();
+  await expect(session.click('${deviceSn}')).rejects.toThrow('匹配多个');
+});
+
 test('首次快照中的真实主文档导航会重试，并只返回新文档的 ref', async ({ page }) => {
   const start = 'http://pwgen.test/start';
   const ready = 'http://pwgen.test/ready';
