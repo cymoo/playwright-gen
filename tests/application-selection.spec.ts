@@ -74,12 +74,14 @@ test('容器断言不扩大到搜索结果，不接受重复标题的多行', as
   await expect(session.assertText('e1', '${pkg}', 'listitem')).rejects.toThrow('不是空值、ref');
 });
 
-test('只向探索暴露描述显式引用的规则，未引用的示例 scope 不参与定位', () => {
+test('只向探索暴露描述或已引用规则内显式使用的参数', () => {
   const config = { params: { sn: 'SN-A' }, rules: {
     device: { scope: '[data-testid="record-panel"]', text: 'Target device', match: 'exact' as const, pick: 'unique' as const },
     app: { scope: '#apps', text: '${sn}', match: 'exact' as const, pick: 'unique' as const },
   } };
   expect(configForDescription('选择 ${sn}，联系 name@app.com', config)).toEqual({ params: config.params, rules: {} });
-  expect(configForDescription('点击 @device；再次点击 @device', config)).toEqual({ params: config.params, rules: { device: config.rules.device } });
+  expect(configForDescription('点击 @device；再次点击 @device', config)).toEqual({ params: {}, rules: { device: config.rules.device } });
+  expect(configForDescription('选择 SN-A', config)).toEqual({ params: {}, rules: {} });
+  expect(configForDescription('点击 @app', config)).toEqual({ params: config.params, rules: { app: config.rules.app } });
   expect(Object.keys(config.rules)).toEqual(['device', 'app']);
 });

@@ -22,6 +22,7 @@ import {
   type BrowserContext,
   type Download,
   type ElectronApplication,
+  type Frame,
   type Locator,
   type Page,
 } from '@playwright/test';
@@ -43,6 +44,8 @@ const INTERACTIVE_SELECTOR =
 /** 操作类动作的超时(重型应用的界面切换可能较慢);断言保持 5s,与回放默认一致。 */
 const ACTION_TIMEOUT = 10_000;
 const ASSERT_TIMEOUT = 5_000;
+const SNAPSHOT_TIMEOUT = 10_000;
+const NAVIGATION_CONTEXT_ERROR = /execution context was destroyed|cannot find context with specified id/i;
 
 /** 生成在浏览器里执行的扫描脚本(IIFE,返回可交互元素元数据数组并打 data-pwref)。 */
 function snapshotScript(sel: string): string {
@@ -91,7 +94,7 @@ function snapshotScript(sel: string): string {
     const tag = el.tagName.toLowerCase();
     // Placeholder is a separate hint, not the control's accessible name.
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return (el.getAttribute('title') || '').trim();
-    return (el.textContent || '').trim();
+    return (el.innerText ?? el.textContent ?? '').replace(/\\s+/g, ' ').trim();
   };
   // A nearby label is evidence, never an invented accessible name. Only accept a
   // small container with one form control and one non-unit leaf label.
@@ -121,6 +124,7 @@ function snapshotScript(sel: string): string {
     placeholder: el.getAttribute('placeholder') || '',
     testid: el.getAttribute('data-testid') || '',
     tag: el.tagName.toLowerCase(),
+    expanded: el.getAttribute('aria-expanded'),
     type: (el.getAttribute('type') || '').toLowerCase(),
     title: el.getAttribute('title') || '',
     id: el.id || '',
@@ -173,6 +177,7 @@ interface Ref {
 
 /** 快照条目附带的选中态(供 Agent 判断开关/复选框当前状态)。 */
 interface ScanItem extends SnapshotItem {
+  expanded?: string | null;
   checked?: boolean;
   value?: string;
   min?: string | null; max?: string | null; step?: string | null;
@@ -286,7 +291,6 @@ export class Session {
       this.context = this.electronApp.context();
       if (this.opts.tracePath) await this.context.tracing.start({ screenshots: true, snapshots: true });
       this.page = await this.electronApp.firstWindow();
-      await this.page.waitForLoadState('domcontentloaded').catch(() => {});
     }
     this.page.on('console', (m) => {
       if (m.type() === 'error') this.consoleErrors.push(m.text());
@@ -312,7 +316,36 @@ export class Session {
   }
 
   async snapshot(): Promise<string> {
-    const items = (await this.page.evaluate(snapshotScript(INTERACTIVE_SELECTOR))) as ScanItem[];
+    const remaining = timeBudget(SNAPSHOT_TIMEOUT);
+    const page = this.page;
+    let navigated = false;
+    const onNavigation = (frame: Frame) => {
+      if (frame === page.mainFrame()) navigated = true;
+    };
+    page.on('framenavigated', onNavigation);
+    try {
+      for (;;) {
+        navigated = false;
+        try {
+          await page.waitForLoadState('domcontentloaded', { timeout: remaining() });
+          const items = (await page.evaluate(snapshotScript(INTERACTIVE_SELECTOR))) as ScanItem[];
+          const aria = await page.locator('body').ariaSnapshot({ timeout: remaining() });
+          const title = await page.title();
+          if (!navigated) return this.formatSnapshot(items, aria, title);
+        } catch (error) {
+          if (page.isClosed() || !NAVIGATION_CONTEXT_ERROR.test(String(error))) throw error;
+        }
+      }
+    } catch (error) {
+      // A partial scan can already have reassigned the DOM handles.
+      this.refs.clear();
+      throw error;
+    } finally {
+      page.off('framenavigated', onNavigation);
+    }
+  }
+
+  private formatSnapshot(items: ScanItem[], aria: string, title: string): string {
     this.refs = new Map();
     const lines: string[] = [];
     items.forEach((it, i) => {
@@ -327,16 +360,16 @@ export class Session {
       const placeholder = it.placeholder && it.placeholder !== shown ? ` [placeholder: "${it.placeholder}"]` : '';
       const facts = [it.field && `邻近字段: ${JSON.stringify(it.field.text)} (非 accessible name)`,
         it.field?.unit && `单位: ${it.field.unit}`,
+        it.tag === 'select' && '原生 <select>',
+        it.expanded != null && `aria-expanded: ${it.expanded}`,
         it.title && `title: ${JSON.stringify(it.title)}`, it.id && `id: ${JSON.stringify(it.id)}`,
         it.value !== undefined && `value: ${JSON.stringify(it.value)}`,
         ...(['min', 'max', 'step'] as const).map(key => it[key] != null && `${key}: ${it[key]}`),
         it.disabled && 'disabled', it.readonly && 'readonly'].filter(Boolean);
       lines.push(`${ref}  ${it.role || 'element'}  "${shown}"${state}${placeholder}${facts.length ? ' [' + facts.join('; ') + ']' : ''}`);
     });
-    let aria = await this.page.locator('body').ariaSnapshot();
     if (aria.length > 3000) aria = aria.slice(0, 3000) + '\n…(ARIA 已截断)';
     const actionable = lines.length ? lines.join('\n') : '(无可交互元素)';
-    const title = await this.page.title();
     const errs = this.consoleErrors.length
       ? `\n控制台错误: ${JSON.stringify(this.consoleErrors.slice(-5))}`
       : '';
@@ -371,8 +404,28 @@ export class Session {
     return null;
   }
 
-  async resolve(target: string, timeout = ASSERT_TIMEOUT, preferForm = false): Promise<{ locator: Locator; descriptor: LocatorDescriptor }> {
+  /** A widget wrapper may include the label of its child option in its own name. */
+  private async exactVisibleText(target: string, value: string, matches: Ref[]) {
+    const descriptor: LocatorDescriptor = { kind: 'text', text: target, exact: true, visible: true };
+    const locator = buildLocator(this.page, { ...descriptor, text: value });
+    const paths = await locator.evaluateAll(elements => elements.map(el => {
+      const refs = [];
+      for (let node: Element | null = el; node; node = node.parentElement) {
+        const ref = node.getAttribute('data-pwref');
+        if (ref) refs.push(ref);
+      }
+      return refs;
+    }));
+    if (paths.length === 1 && matches.every(match => paths[0].includes(match.ref))) return { locator, descriptor };
+  }
+
+  async resolve(
+    target: string,
+    timeout = ASSERT_TIMEOUT,
+    { preferForm = false, textTarget }: { preferForm?: boolean; textTarget?: 'click' | 'visibility' } = {},
+  ): Promise<{ locator: Locator; descriptor: LocatorDescriptor }> {
     const t = (target || '').trim();
+    const params = this.opts.params ?? {};
     const matchingRefs = (value: string) => {
       const refs = [...this.refs.values()];
       const low = value.toLowerCase();
@@ -385,8 +438,9 @@ export class Session {
       if (!rule) throw new ResolveError(`未定义规则 ${t}`);
       return { locator: await resolveRule(this.page, rule, this.opts.params ?? {}, timeout), descriptor: { kind: 'rule', rule } };
     }
+    const literalError = !/^e\d+$/.test(t) && literalReferenceError(t, params);
+    if (literalError) throw new ResolveError(literalError);
     if (/\$\{[A-Za-z_]\w*\}/.test(t)) {
-      const params = this.opts.params ?? {};
       const value = paramText(t, params);
       // Parameters may identify an accessible name, not a standalone DOM text node.
       // Use the same faithful candidates as ordinary targets, retaining the explicit template.
@@ -397,8 +451,15 @@ export class Session {
         matches = exact.length ? exact : refs.filter(r => r[field].includes(value));
         if (matches.length) break;
       }
+      if (textTarget && (matches.length > 1 || matches.length === 1 && matches[0].name !== value)) {
+        const exact = await this.exactVisibleText(t, value, matches);
+        if (exact) return exact;
+      }
       if (matches.length > 1) {
-        throw new ResolveError(`参数目标 "${t}" 匹配多个可交互元素，请用包含参数的完整名称或 @规则限定范围。`);
+        const candidates = matches.slice(0, 3).map(r => `${r.ref} ${r.role || 'element'} "${r.name}"`).join(', ');
+        const hint = textTarget === 'click' ? '自定义下拉框请展开后按选项文本点击，可用 click 的 role 或 @规则限定。'
+          : '请用完整名称或 @规则限定范围；验证已选值时可用 assert_text 指定已选容器。';
+        throw new ResolveError(`参数目标 "${t}" 匹配多个可交互元素。 ${hint} 候选：${candidates}`);
       }
       if (matches.length === 1) {
         const r = matches[0];
@@ -459,6 +520,8 @@ export class Session {
       const matches = titles.length ? titles : matchBy('field');
       if (matches.length === 1) ref = matches[0].ref;
       else if (matches.length > 1) {
+        const exact = textTarget && await this.exactVisibleText(t, t, matches);
+        if (exact) return exact;
         const cands = matches.map((m) => `${m.ref}("${m.name}")`).join(', ');
         throw new ResolveError(`"${target}" 匹配到多个可交互元素:${cands}。请用具体 ref。`);
       }
@@ -480,25 +543,43 @@ export class Session {
         }
       }
       if (referenceFailure) throw new ResolveError(referenceFailure);
+      if (textTarget && t !== ref) {
+        const exact = await this.exactVisibleText(t, t, [r]);
+        if (exact) return exact;
+      }
       throw new ResolveError(
         `"${target}" 无法推导出稳定唯一的语义定位,请换用更明确的元素或 ref。当前:\n${this.refsBrief()}`,
       );
     }
 
     // 2. 文本兜底(适合断言目标:提示 / 标题文本)
-    const error = literalReferenceError(t, this.opts.params ?? {});
-    if (error) throw new ResolveError(error);
+    if (textTarget) {
+      const exact = await this.exactVisibleText(t, t, []);
+      if (exact) return exact;
+    }
     const byText = this.page.getByText(t);
     const cnt = await byText.count();
     if (cnt === 1) return { locator: byText, descriptor: { kind: 'text', text: t } };
+    if (textTarget === 'click' && cnt > 1) throw new ResolveError(`"${target}" 匹配到 ${cnt} 个文本元素，请用完整名称、ref 或 @规则限定范围。`);
     if (cnt > 1) return { locator: byText.first(), descriptor: { kind: 'text', text: t, nth: 0 } };
     throw new ResolveError(`未找到匹配 "${target}" 的元素。当前可交互元素:\n${this.refsBrief()}`);
   }
 
   // ---- 行动(返回记录用的描述符)----
 
-  async click(target: string): Promise<LocatorDescriptor> {
-    const { locator, descriptor } = await this.resolve(target);
+  async click(target: string, role?: string): Promise<LocatorDescriptor> {
+    if (role) {
+      if (!target.trim() || /^(?:e\d+$|@)/.test(target.trim())) throw new ResolveError('指定 role 时，target 必须是完整可访问名称，可保留参数占位符。');
+      const params = this.opts.params ?? {};
+      const error = literalReferenceError(target, params);
+      if (error) throw new ResolveError(error);
+      const descriptor: LocatorDescriptor = { kind: 'role', role, name: target.trim(), exact: true };
+      const locator = buildLocator(this.page, mapLocatorText(descriptor, text => paramText(text, params)));
+      await expect(locator, `${role} "${target}" 必须唯一匹配`).toHaveCount(1, { timeout: ASSERT_TIMEOUT });
+      await locator.click({ timeout: ACTION_TIMEOUT });
+      return descriptor;
+    }
+    const { locator, descriptor } = await this.resolve(target, ASSERT_TIMEOUT, { textTarget: 'click' });
     await locator.click({ timeout: ACTION_TIMEOUT });
     return descriptor;
   }
@@ -557,7 +638,7 @@ export class Session {
   }
 
   async fill(target: string, text: string): Promise<LocatorDescriptor> {
-    const { locator, descriptor } = await this.resolve(target, ASSERT_TIMEOUT, true);
+    const { locator, descriptor } = await this.resolve(target, ASSERT_TIMEOUT, { preferForm: true });
     await locator.fill(paramText(text, this.opts.params ?? {}), { timeout: ACTION_TIMEOUT });
     return descriptor;
   }
@@ -575,7 +656,10 @@ export class Session {
   }
 
   async selectOption(target: string, value: string): Promise<LocatorDescriptor> {
-    const { locator, descriptor } = await this.resolve(target, ASSERT_TIMEOUT, true);
+    const { locator, descriptor } = await this.resolve(target, ASSERT_TIMEOUT, { preferForm: true });
+    if (!await locator.evaluate(el => el.tagName === 'SELECT', undefined, { timeout: ASSERT_TIMEOUT })) {
+      throw new ResolveError('select_option 只接受原生 <select>。自定义下拉框请点击展开，再点击目标选项。');
+    }
     await locator.selectOption(paramText(value, this.opts.params ?? {}), { timeout: ACTION_TIMEOUT });
     return descriptor;
   }
@@ -593,7 +677,7 @@ export class Session {
       const low = paramText(target, this.opts.params ?? {}).trim().toLowerCase();
       const namedAction = low && [...this.refs.values()].some(r => !r.formControl && r.role &&
         r.role !== 'generic' && r.name.toLowerCase().includes(low));
-      const { locator, descriptor } = await this.resolve(target, ASSERT_TIMEOUT, !namedAction);
+      const { locator, descriptor } = await this.resolve(target, ASSERT_TIMEOUT, { preferForm: !namedAction });
       await locator.press(paramText(key, this.opts.params ?? {}), { timeout: ACTION_TIMEOUT });
       return descriptor;
     }
@@ -612,7 +696,7 @@ export class Session {
 
   async assertVisible(target: string): Promise<LocatorDescriptor> {
     if (target.startsWith('@')) return this.waitFor(target, ASSERT_TIMEOUT);
-    const { locator, descriptor } = await this.resolve(target);
+    const { locator, descriptor } = await this.resolve(target, ASSERT_TIMEOUT, { textTarget: 'visibility' });
     await expect(locator).toBeVisible({ timeout: ASSERT_TIMEOUT });
     return descriptor;
   }
@@ -636,7 +720,7 @@ export class Session {
 
   async assertValue(target: string, value: string, timeoutMs = ASSERT_TIMEOUT): Promise<LocatorDescriptor> {
     const remaining = timeBudget(timeoutMs);
-    const { locator, descriptor } = await this.resolve(target, remaining(), true);
+    const { locator, descriptor } = await this.resolve(target, remaining(), { preferForm: true });
     await expect(locator).toHaveValue(paramText(value, this.opts.params ?? {}), { timeout: remaining() });
     return descriptor;
   }
@@ -663,7 +747,7 @@ export class Session {
     }
     const remaining = timeBudget(timeoutMs);
     if (this.refs.has(t) || t.includes('${')) {
-      const { locator, descriptor } = await this.resolve(t, remaining());
+      const { locator, descriptor } = await this.resolve(t, remaining(), { textTarget: 'visibility' });
       await expect(locator).toBeVisible({ timeout: remaining() });
       return descriptor;
     }
