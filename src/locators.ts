@@ -86,6 +86,7 @@ export function renderLocator(d: LocatorDescriptor, base = 'page', timeoutMs = 5
       break;
     case 'title':
       expr = `${base}.getByTitle(${jsLit(d.text)}, { exact: true })`;
+      if (d.visible) expr += '.filter({ visible: true })';
       break;
     case 'css':
       expr = `${base}.locator(${jsLit(d.selector)})`;
@@ -98,7 +99,8 @@ export function renderLocator(d: LocatorDescriptor, base = 'page', timeoutMs = 5
       break;
     case 'text': {
       const optStr = d.exact ? ', { exact: true }' : '';
-      expr = `${base}.getByText(${jsLit(d.text)}${optStr})`;
+      const scope = d.scope ? `${base}.locator(${jsLit(d.scope)}).filter({ visible: true })` : base;
+      expr = `${scope}.getByText(${jsLit(d.text)}${optStr})`;
       if (d.visible) expr += '.filter({ visible: true })';
       break;
     }

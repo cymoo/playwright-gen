@@ -206,6 +206,7 @@ export function buildLocator(page: Page, d: LocatorDescriptor): Locator {
       break;
     case 'title':
       loc = page.getByTitle(d.text, { exact: true });
+      if (d.visible) loc = loc.filter({ visible: true });
       break;
     case 'css':
       loc = page.locator(d.selector);
@@ -218,10 +219,12 @@ export function buildLocator(page: Page, d: LocatorDescriptor): Locator {
     case 'container':
       loc = page.getByRole(d.role).filter({ has: page.getByText(d.text, { exact: true }) });
       break;
-    case 'text':
-      loc = page.getByText(d.text, { exact: d.exact });
+    case 'text': {
+      const scope = d.scope ? page.locator(d.scope).filter({ visible: true }) : page;
+      loc = scope.getByText(d.text, { exact: d.exact });
       if (d.visible) loc = loc.filter({ visible: true });
       break;
+    }
     default: {
       const _never: never = d;
       throw new Error(`unknown locator kind: ${JSON.stringify(_never)}`);
@@ -405,8 +408,8 @@ export class Session {
   }
 
   /** A widget wrapper may include the label of its child option in its own name. */
-  private async exactVisibleText(target: string, value: string, matches: Ref[]) {
-    const descriptor: LocatorDescriptor = { kind: 'text', text: target, exact: true, visible: true };
+  private async exactVisibleText(target: string, value: string, matches: Ref[], scope?: string) {
+    const descriptor: LocatorDescriptor = { kind: 'text', text: target, exact: true, visible: true, ...(scope ? { scope } : {}) };
     const locator = buildLocator(this.page, { ...descriptor, text: value });
     const paths = await locator.evaluateAll(elements => elements.map(el => {
       const refs = [];
@@ -417,6 +420,48 @@ export class Session {
       return refs;
     }));
     if (paths.length === 1 && matches.every(match => paths[0].includes(match.ref))) return { locator, descriptor };
+  }
+
+  /** Prefer a replayable option label over an incidental title whenever both identify the same option. */
+  private async textForOption(target: string, value: string, ref: Ref, option: Locator) {
+    const direct = await this.exactVisibleText(target, value, [ref]);
+    if (direct) return direct;
+    const scopes = await option.evaluateAll(elements => {
+      if (elements.length !== 1) return [];
+      const selectors: string[] = [];
+      for (let parent = elements[0].parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        const role = parent.getAttribute('role');
+        const testId = parent.getAttribute('data-testid');
+        if (testId) selectors.push(`[data-testid="${CSS.escape(testId)}"]`);
+        if (role === 'listbox' || role === 'menu') selectors.push(`[role="${role}"]`);
+        if (parent.id) selectors.push(`#${CSS.escape(parent.id)}`);
+      }
+      return selectors;
+    });
+    for (const scope of scopes) {
+      if (scope.includes('${') || literalReferenceError(scope, this.opts.params ?? {})) continue;
+      if (await this.page.locator(scope).filter({ visible: true }).count() !== 1) continue;
+      const scoped = await this.exactVisibleText(target, value, [ref], scope);
+      if (scoped) return scoped;
+    }
+  }
+
+  /** An independently rendered option can be outside the trigger's DOM branch. */
+  private async exactOption(target: string, value: string, matches: Ref[]) {
+    const titled = [...this.refs.values()].filter(ref => ref.title === value);
+    const nested = await this.exactVisibleText(target, value, [...matches, ...titled]);
+    if (nested) return nested;
+    // A portal can be outside generic wrappers that merely contain the SN.
+    // Require positive evidence of the separate option, and keep competing
+    // controls with actual roles or exact names ambiguous.
+    if (titled.length !== 1) return;
+    const ref = titled[0];
+    if (matches.some(match => match !== ref && (match.name === value || (match.role && match.role !== 'generic')))) return;
+    const descriptor: LocatorDescriptor = { kind: 'title', text: target, visible: true };
+    const locator = buildLocator(this.page, { ...descriptor, text: value });
+    if (await elementIsRef(locator, ref.ref)) {
+      return await this.textForOption(target, value, ref, locator) ?? { locator, descriptor };
+    }
   }
 
   async resolve(
@@ -452,7 +497,8 @@ export class Session {
         if (matches.length) break;
       }
       if (textTarget && (matches.length > 1 || matches.length === 1 && matches[0].name !== value)) {
-        const exact = await this.exactVisibleText(t, value, matches);
+        const exact = textTarget === 'click' ? await this.exactOption(t, value, matches)
+          : await this.exactVisibleText(t, value, matches);
         if (exact) return exact;
       }
       if (matches.length > 1) {
@@ -520,7 +566,9 @@ export class Session {
       const matches = titles.length ? titles : matchBy('field');
       if (matches.length === 1) ref = matches[0].ref;
       else if (matches.length > 1) {
-        const exact = textTarget && await this.exactVisibleText(t, t, matches);
+        const exact = textTarget === 'click' && matches.every(match => match.name.toLowerCase() !== low)
+          ? await this.exactOption(t, t, matches)
+          : textTarget && await this.exactVisibleText(t, t, matches);
         if (exact) return exact;
         const cands = matches.map((m) => `${m.ref}("${m.name}")`).join(', ');
         throw new ResolveError(`"${target}" 匹配到多个可交互元素:${cands}。请用具体 ref。`);
@@ -539,7 +587,12 @@ export class Session {
         if (faithful) {
           const error = literalReferenceError(faithful, this.opts.params ?? {});
           if (error) { referenceFailure = error; continue; }
-          return { locator: buildLocator(this.page, faithful), descriptor: faithful };
+          const locator = buildLocator(this.page, faithful);
+          if (textTarget === 'click' && faithful.kind === 'title') {
+            const text = await this.textForOption(faithful.text, faithful.text, r, locator);
+            if (text) return text;
+          }
+          return { locator, descriptor: faithful };
         }
       }
       if (referenceFailure) throw new ResolveError(referenceFailure);

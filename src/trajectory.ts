@@ -18,11 +18,11 @@ export type LocatorDescriptor =
   | { kind: 'label'; text: string; exact?: boolean; nth?: number }
   | { kind: 'placeholder'; text: string; nth?: number }
   | { kind: 'testId'; testId: string; nth?: number }
-  | { kind: 'title'; text: string; nth?: never }
+  | { kind: 'title'; text: string; visible?: true; nth?: never }
   | { kind: 'css'; selector: string; nth?: never }
   | { kind: 'field'; text: string; levels: number; tag: 'input' | 'textarea' | 'select'; nth?: never }
   | { kind: 'container'; role: ContainerRole; text: string; nth?: never }
-  | { kind: 'text'; text: string; exact?: boolean; visible?: true; nth?: number };
+  | { kind: 'text'; text: string; exact?: boolean; visible?: true; scope?: string; nth?: number };
 
 /**
  * 一条轨迹步骤(判别联合)。assertVisible 的 timeoutMs 用于 wait_for 的长等待。
