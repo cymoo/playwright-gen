@@ -26,10 +26,16 @@ export interface ReuseConfig { params: Params; rules: Record<string, Rule> }
 export function loadConfig(path?: string): ReuseConfig {
   return schema.parse(path ? JSON.parse(readFileSync(path, 'utf8')) : {});
 }
-/** Only explicit @aliases authorize rule use; unrelated example scopes must not guide exploration. */
+/** Exploration uses parameters named in the description or in an explicitly referenced rule. */
 export function configForDescription(description: string, config: ReuseConfig): ReuseConfig {
   const names = new Set([...description.matchAll(/(?<![\w.+-])@([A-Za-z_]\w*)/g)].map(m => m[1]));
-  return { params: config.params, rules: Object.fromEntries(Object.entries(config.rules).filter(([name]) => names.has(name))) };
+  const rules = Object.fromEntries(Object.entries(config.rules).filter(([name]) => names.has(name)));
+  const templates = [description, ...Object.values(rules).map(rule => rule.locator
+    ? (rule.locator.kind === 'role' ? rule.locator.name ?? '' : rule.locator.value)
+    : rule.text)];
+  const keys = new Set(templates.flatMap(text => [...text.matchAll(/\$\{([A-Za-z_]\w*)\}/g)].map(match => match[1])));
+  const params = Object.fromEntries(Object.entries(config.params).filter(([key]) => keys.has(key)));
+  return { params, rules };
 }
 export function validateDescription(description: string, config: ReuseConfig): void {
   if ((Object.keys(config.params).length || Object.keys(config.rules).length) &&

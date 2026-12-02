@@ -109,8 +109,9 @@ const AGENT_SYSTEM = `你是 UI 测试探索 Agent,在真实浏览器/应用里"
 - **保存/导出/下载文件的按钮用 click_and_save**(指定保存文件名),不要用 click:下载产物和操作系统的原生保存对话框都不在页面里,普通 click 拿不到文件;click_and_save 会自动接住下载/原生对话框并把文件落到指定路径,文件真实生成才算成功——它同时就是该步骤"文件已保存"的验证。不要尝试与原生保存对话框交互。
 - **打开/导入/上传已有本地文件必须用 click_and_open(target, file_path)**，例如点击 Import file 并选择目录参数下的文件时，file_path 保留为 "\${rdcPath}/\${rdcName}"。该工具点击前接管 Electron 原生打开对话框或网页文件选择器，不需要也不能在 DOM 中寻找原生文件名输入框；不要用 click_and_save（它用于生成新文件）、PowerShell、剪贴板或按键脚本来导入。若先有 Open file 页面入口，先用 click 进入，再对实际触发文件选择的 Import file 按钮用 click_and_open。工具成功仅表示已选择文件，仍须 wait_for/assert_* 验证 Explorer 等预期结果。
 - 若提示"未找到 / 匹配多个 / 无法唯一定位",先 get_page_state 看最新 ref,再改用具体 ref 或更精确的名称。
-- 下拉选择用 select_option;若它不适用(自定义下拉),点击展开后再点击选项。
-- 选择应用/设备后，断言应定位到已选控件或明确的已选区域，再验证其中包含参数值；不要仅在全页面搜索同一包名来证明选择成功。ARIA 中若显示 listitem/row 内包含标题和当前值，使用 assert_text(target=标题, text=参数引用, container_role="listitem" 或 "row") 验证整行；标题本身不包含旁边的当前值。不要重复同一歧义断言或随意取第一项。
+- 只有快照标记为原生 <select> 的控件才用 select_option，下拉控件本身填 target，选项文本或值填 value。自定义下拉框先点击展开，再 click 选项。SN 选项显示为单独一行时，target 只填描述中的 SN 或参数占位符，不拼接旁边的设备号或外层容器文本；ARIA 中可见 option/menuitem/radio 等角色时可用 click 的 role 限定。
+- 选择设备后，如果描述的预期是 Application to profile 等后续区域出现，立即用 wait_for 等待该区域，然后调用 step_done。只有描述明确要求校验所选 SN 时才额外验证该值；无需再操作设备下拉框。
+- 若描述要求验证所选应用或设备的身份，在已选控件或明确的已选区域断言参数值。不要仅在全页面搜索同一包名来证明选择成功。ARIA 中若显示 listitem/row 内包含标题和当前值，使用 assert_text(target=标题, text=参数引用, container_role="listitem" 或 "row") 验证整行；标题本身不包含旁边的当前值。不要重复同一歧义断言或随意取第一项。
 - 当前磁盘/设备状态可能来自上次运行。当前步骤要求选择应用、设备或配置时，即使当前值碰巧正确，也必须执行并记录能建立该状态的操作（原生 select/check/uncheck 是幂等的，自定义选择器应展开并重新选择目标）。先操作、再验证选择结果；不能在选择之前断言目标已选中。仅为了解初始值时使用 get_page_state，不要把预检查录成 assert_*。禁止通过删掉/放宽断言掩盖错误。
 - 邻近字段是 DOM 关联线索，不是真实 accessible name。优先使用 ref 或用户 @规则操作对应控件；重复字段必须限定范围。数字字段的单位与数值分开：100us 通常填数字 100，再按页面行为 Enter 或 Tab 提交，并用 assert_value 验证提交后的值。不要把单位填进 number input，也不要臆测单位换算。
 - 操作失败会返回失败原因,依据它调整策略:换更精确的目标、先 wait_for 等待、或改用其他操作。
@@ -147,14 +148,20 @@ export function makeTools(ctx: ToolCtx): ToolSet {
   const actionTools = new Set(['click', 'click_and_open', 'click_and_save', 'fill', 'check', 'uncheck',
     'select_option', 'hover', 'press_key', 'run_command', 'write_file']);
 
-  const withState = async (msg: string) => `${msg}\n\n${await session.snapshot()}`;
   // 所有异常(定位失败/超时等)都转为文字反馈给模型,让它自纠而不是中断对话
+  const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 600);
   const guard = async <T>(fn: () => Promise<T>): Promise<T | string> => {
     try {
       return await fn();
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      return `操作失败:${msg.slice(0, 600)}`;
+      return `操作失败:${errorText(e)}`;
+    }
+  };
+  const withState = async (msg: string) => {
+    try {
+      return `${msg}\n\n${await session.snapshot()}`;
+    } catch (error) {
+      return `${msg}（已记录）\n\n页面状态暂不可用: ${errorText(error)}。如需观察，请调用 get_page_state。`;
     }
   };
 
@@ -162,15 +169,15 @@ export function makeTools(ctx: ToolCtx): ToolSet {
     get_page_state: tool({
       description: '获取当前页面状态(ARIA 树 + 可交互元素 ref 列表)。操作类工具的返回已附带最新状态,仅在需要重新观察时调用。',
       inputSchema: z.object({}),
-      execute: async () => await session.snapshot(),
+      execute: async () => guard(() => session.snapshot()),
     }),
 
     click: tool({
-      description: '点击元素。target 可为 ref(如 e3)或元素可见名称(如 打开设置)。',
-      inputSchema: z.object({ target: z.string() }),
-      execute: async ({ target }) =>
+      description: '点击元素。target 可为 ref、名称或参数模板。自定义下拉框展开后可用 role（例如 option）限定选项，target 此时填写选项的完整可访问名称。',
+      inputSchema: z.object({ target: z.string(), role: z.enum(['option', 'menuitem', 'radio', 'button', 'combobox', 'listitem']).optional() }),
+      execute: async ({ target, role }) =>
         guard(async () => {
-          const d = await session.click(target);
+          const d = await session.click(target, role);
           traj.add({ kind: 'click', target: d });
           return withState(`已点击:${target}`);
         }),
@@ -251,7 +258,7 @@ export function makeTools(ctx: ToolCtx): ToolSet {
     }),
 
     select_option: tool({
-      description: '在下拉框(select / combobox)选择一个选项。value 为选项的可见文本或 value。',
+      description: '在原生 <select> 中选择选项。target 为 <select> 控件，value 为选项的可见文本或 value（可用参数占位符）。自定义下拉框请使用 click 展开并点击选项。',
       inputSchema: z.object({ target: z.string(), value: z.string() }),
       execute: async ({ target, value }) =>
         guard(async () => {
@@ -476,6 +483,7 @@ export function makeTools(ctx: ToolCtx): ToolSet {
           if (actionTools.has(name) && traj.since(mark).some(s => !s.kind.startsWith('assert'))) {
             unrecoveredFailures.clear();
           } else unrecoveredFailures.delete(name);
+          if (!pendingFailures.size && !unrecoveredFailures.size) ctx.flag.lastError = undefined;
         }
       }
       return result;
@@ -553,7 +561,8 @@ async function explore(
       await session.goto(opts.target.url);
       traj.add({ kind: 'goto', url: opts.target.url });
     }
-    writeFileSync(join(runDir, `initial_state_round${round}.txt`), await session.snapshot(), 'utf8');
+    const initialState = await session.snapshot();
+    writeFileSync(join(runDir, `initial_state_round${round}.txt`), initialState, 'utf8');
 
     for (let i = 0; i < plan.steps.length; i++) {
       const step = plan.steps[i];
@@ -576,8 +585,8 @@ async function explore(
         flag,
       });
       const hints = [replayHint].filter((h): h is string => !!h);
-      const state = await session.snapshot();
-      await generateText({
+      const state = i === 0 ? initialState : await session.snapshot();
+      const response = await generateText({
         model: deepseekModel(),
         system: AGENT_SYSTEM + `
 复用约定:用户的参数占位符必须原样传给工具，不得替换为样例值；@规则名必须原样作为 target，禁止改用 ref 或当次编号。参数 ${JSON.stringify(config.params)}；描述明确引用的规则 ${JSON.stringify(config.rules)}。只可使用这些规则，规则的 scope 必须真实存在，不能假定示例选择器就是当前页面结构。不支持自动循环和条件分支；用户需拆成明确步骤或独立场景，目录遍历由 replay 命令处理。`,
@@ -590,8 +599,10 @@ async function explore(
       });
 
       if (!flag.done) {
-        const detail = flag.lastError ? `最近一次工具错误/完成驳回: ${flag.lastError}` : '模型未调用有效的 step_done';
-        return { traj, summaries, failed: { index: i, reason: `本次步骤未完成（预算 ${budget} 轮）；${detail}；丢弃会话，通过 --max-repairs 从新会话重新探索` } };
+        const detail = flag.lastError ? `未解决的工具错误/完成驳回: ${flag.lastError}` : '模型未调用有效的 step_done';
+        const delta = traj.since(mark);
+        const assertions = delta.filter(s => s.kind.startsWith('assert')).length;
+        return { traj, summaries, failed: { index: i, reason: `本次步骤未完成（使用 ${response.steps.length}/${budget} 轮，已记录 ${delta.length - assertions} 个操作、${assertions} 个页面断言）；${detail}` } };
       }
       summaries.push(flag.summary || '(已完成)');
       console.log(`    ✓ ${flag.summary.slice(0, 80)}`);
